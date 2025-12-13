@@ -1,0 +1,214 @@
+---
+title: "446 Final Project Report"
+subtitle: "Chicago Public Library Events"
+author: Gabby Lara Larimore
+format: html
+editor: visual
+editor_options: 
+  chunk_output_type: console
+---
+
+## Introduction
+
+The Chicago Public Library (CPL) opened in 1873 and now has 81 locations throughout the city. Every year CPL hosts thousands of events at these locations. The Chicago Data Portal has a data set from CPL that lists all future events that they are hosting. This data set contains one row per event with basic information about the event such as event title, description, type, audience, language, location address, zip, coordinates, start and end date among other variables.
+
+I was interested in the following variables: the event language, type, audience, and location information. Chicago is a diverse city, but it is heavily segregated and I was interested in seeing if the events offered by CPL matched Chicago's population or if the events offered skewed towards a certain population over another.
+
+```{r}
+#| label: load libraries
+#| echo: false
+r = getOption("repos")
+r["CRAN"] = "http://cran.us.r-project.org"
+options(repos = r)
+install.packages("devtools")
+install.packages("flextable")
+
+library(remotes)
+install_version("RSocrata", version = "1.7.15-1", repos = "http://cran.us.r-project.org")
+library(RSocrata)
+library(tidyverse)
+library(dplyr)
+library(tidyr)
+library(janitor)
+library(httr)
+library(jsonlite)
+library(ggplot2)
+library(forcats)
+library(sf)
+library(terra)
+library(spData)
+library(tmap)
+library(leaflet)
+library(shiny)
+library(shinythemes)
+library(tigris)
+library(rpart)
+library(rpart.plot)
+library(tidymodels)
+library(tidyverse)
+```
+
+```{r}
+#| label: Read in API url and get all the data I need
+#| echo: false #since this contains senstive info
+
+ API <- read.socrata("https://data.cityofchicago.org/api/v3/views/vsdy-d8k7/",
+  app_token = "",
+  email     = "",
+  password  = ""
+)
+
+```
+
+API link - https://data.cityofchicago.org/api/v3/views/vsdy-d8k7/query.json
+
+```{r}
+#| label: Look at data and select variables 
+
+lib_events <- API %>% 
+  select (event_audiences, event_languages, event_types, location_address, location_zip, location_name, cancelled, event_id, location, event_types)
+
+```
+
+```{r}
+#| label: Deal with missing values
+#Virtual events do not have values in location_address field or other location fields, but I want to be able to group those events together so I add info or make them NA
+# I checked this on the Chicago Data Portal by checking event url links and verifying that blanks were virtual events.
+
+lib_events$location_address[lib_events$location_address == ""] <- NA #marking the address as NA
+lib_events$location_zip[lib_events$location_zip == ""] <- "Virtual" #marking zip as NA
+lib_events$location_name[lib_events$location_name == ""] <- "Virtual" #marking the name as "Virtual" so that I can bucket them
+lib_events$location[lib_events$location == ""] <- NA #marking missing locations as NA so that I can map the other events
+
+#Grouping the languages into "English, "Spanish", "English/Spanish" and "other" in order to graph
+lib_events <- lib_events %>%
+  mutate(language_group =
+           case_when(
+             event_languages == "English" ~ "English", #leaving English as is
+             event_languages == "Spanish (Español)" ~ "Spanish", #leaving Spanish as is
+             event_languages == "English | Spanish (Español)" ~ "English/Spanish", #leaving English/Spanish as is
+             TRUE ~ "Other" #everything else
+           ))
+#grouping event audiences 
+lib_events <- lib_events %>%
+  mutate(
+    babies       = str_detect(event_audiences, "Babies"),
+    toddlers     = str_detect(event_audiences, "Toddlers"),
+    preschool    = str_detect(event_audiences, "Preschoolers"),
+    kids         = str_detect(event_audiences, "Kids"),
+    tweens       = str_detect(event_audiences, "Tweens"),
+    teens        = str_detect(event_audiences, "Teens"),
+    adults       = str_detect(event_audiences, "Adults"),
+    seniors      = str_detect(event_audiences, "Seniors"),
+    n_groups = babies + toddlers + preschool + kids + tweens + teens + adults + seniors,
+    audience_group = case_when(
+      n_groups > 1 ~ "multi-age",# multiple audiences → multi-age
+      babies | toddlers | preschool ~ "early childhood (0–5)",
+      kids | tweens ~ "kids (6–13)",
+      teens ~ "teens (13–19)",
+      adults ~ "adults",
+      seniors ~ "seniors",
+      TRUE ~ "other"
+    )
+  ) %>%
+  select(-babies, -toddlers, -preschool, -kids, -tweens, -teens, -adults, -seniors, -n_groups)
+
+
+# doing the same with event types
+lib_events <- lib_events %>%
+  mutate(
+    event_type_group = case_when(
+      str_detect(event_types, "Story Time|Crafts, Games and Play") ~ "Kids & family",
+      str_detect(event_types, "Art, Movies and Performances|Author Events") ~ "Arts & culture",
+      str_detect(event_types, "Book Clubs|Writing and Poetry") ~ "Books & reading",
+      str_detect(event_types, "Continuing Education and College|Jobs and Careers") ~ "Education & career",
+      str_detect(event_types, "Computers and Technology") ~ "Tech",
+      str_detect(event_types, "Health and Science") ~ "Health",
+      str_detect(event_types, "Workshops|DIY") ~ "Workshops",
+      str_detect(event_types, "Celebrations|Outreach|Tours") ~ "Community",
+      str_detect(event_types, "Library Closures") ~ "Administrative",
+      TRUE ~ "other"
+    )
+  )
+
+```
+
+## Key Findings
+
+After cleaning and wrangling the data, I was able to start answering some of the questions I had. The first question that came to mind was the number of events that CPL offered in languages others than English. A majority of events hosted by CPL are in English which makes sense since the majority of Chicago's population speaks English. Spanish is the second most common language in Chicago so it makes sense to that it is the second most common for CPL events.
+
+Out of the 3,511 events in the data set, 3,184 (91%) of them were in English, 245 (7%) were in both English and Spanish, 41 (1.2%) were in just Spanish, and the other 41 (1.2%) were in a mix of languages (Korean, Chinese, Arabic, Russian, Polish, as well as English and Spanish).
+
+```{r}
+#| label: Bar Chart of number of events by event languages
+
+#graphing it to see what it looks like 
+ggplot(data = lib_events, aes(x = fct_infreq(language_group), fill = language_group)) +
+  geom_bar() +
+  geom_text(stat = "count",
+            aes(label = after_stat(count)),
+            hjust = -0.1, size = 3.5) +
+  scale_fill_brewer(palette = "Dark2") +
+  labs(
+    x = "Event Language",
+    y = "Number of Events",
+    title = "Number of Events by Language",
+    fill = "Language"
+  ) +
+  theme_minimal() +
+  coord_flip(clip = "off")
+
+```
+
+I created a decision tree to predict whether an event would be hosted in person or online. As we can see the first split happens with the type of event it is. If the event falls into the "administrative", "arts and culture", "workshop", "technology", "kids and family", "education and career", "community" or "health" categories it is most likely to happen in person. 87% of events fall into this bucket. The next split is again with event types, but this time with "books and reading" falling to most likely to happen in person. 12% of the events fall in here. finally, the third and last split is based on the audience, with events for adults most likely to happen in person.
+
+```{r}
+#| label: Decision tree
+
+#creating a data set just for the decision tree 
+# making a new variable "Event_location that will be a binary no if virtual, yes if in person
+tree_data <- lib_events %>% 
+  select(location_name, event_type_group, event_languages, audience_group) %>% 
+  drop_na(location_name, event_type_group, event_languages, audience_group) %>% 
+  mutate(
+    event_location = if_else(
+      str_detect(location_name, regex("Virtual", ignore_case = TRUE)),
+      "no",
+      "yes"
+    )
+  )
+
+tree_spec <- decision_tree(tree_depth = 5, cost_complexity = 0) %>%
+  set_engine("rpart") %>%
+  set_mode("classification")
+
+tree_fit <- workflow() %>%
+  add_model(tree_spec) %>%
+  add_formula(as.factor(event_location) ~ event_type_group + event_languages + audience_group) %>%
+  fit(data = tree_data)
+
+simple_tree <- tree_fit %>% extract_fit_parsnip() %>% pluck("fit")
+
+op <- par(no.readonly = TRUE)
+on.exit(par(op), add = TRUE)
+par(mar = c(4, 4, 2, 1))  
+
+rpart.plot(
+  simple_tree,
+  type = 3,        
+  extra = 104,     
+  fallen.leaves = TRUE,
+  main = "Predicting Event Location"
+)
+
+```
+
+## Equity and fairness concerns & Policy implications
+
+This data set only includes events from the day the data was accessed to the last day of the following year. It doesn't have historical events so it makes any analysis difficult since it is for a relatively small chunk of time in comparison to the years that CPL has been offering events. It would be interesting to see how CPL event offerings have changed over time. This data also does not have information on attendance rates which is an important factor when considering what events to offer as well as when and where to offer them. CPL would take attendance records into account when choosing whether or not to offer an event again. A poorly attended event is not worth the time and energy it take to create and host it.
+
+CPL hosts many English and Spanish speaking events which is wonderful, but there is a stark difference in number of events offered for other languages. I do wonder if that number of events has been increased over the years or not. This is something that would be more easily judged with historical data. I cannot say whether there is an equity issue since I do not have the entire picture.
+
+Looking at the interactive shiny app that I created, it does seem that CPL offers events evenly at their locations and even at off site locations. Again, this would be interesting to track year over year to see what the trend is over time, but was not possible with the data that I had access to.
+
+Something to keep in mind as a policy implication is that this the number of events that the library can host now, but with policy changes in the federal government and budget cuts that could very well change in the future. If communities want to continue to be able to attend events hosted by CPL they need to ensure that they are making their voices heard so that CPL's budget is not cut any further.
