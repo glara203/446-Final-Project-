@@ -1,0 +1,341 @@
+---
+title: "R_scripts"
+author: Gabby Lara Larimore
+format: html
+editor: visual
+editor_options: 
+  chunk_output_type: console
+---
+
+This quarto document contains all the code for the final project. I find it easier to work in quarto docs.
+
+```{r}
+#| label: load libraries
+
+install.packages("remotes")
+library(remotes)
+install_version("RSocrata", version = "1.7.15-1", repos = "http://cran.us.r-project.org")
+library(RSocrata)
+library(usethis)
+library(tidyverse)
+library(dplyr)
+library(tidyr)
+library(janitor)
+library(httr)
+library(jsonlite)
+library(ggplot2)
+library(forcats)
+install.packages("sf")
+library(sf)
+library(terra)
+library(spData)
+install.packages("tmap", repos = c("https://r-tmap.r-universe.dev",
+                                   "https://cloud.r-project.org"))
+
+library(tmap)
+install.packages("leaflet")
+library(leaflet)
+library(shiny)
+library(shinythemes)
+install.packages("tigris")
+library(tigris)
+library(rpart)
+library(rpart.plot)
+library(tidymodels)
+library(tidyverse)
+```
+
+```{r}
+#| label: Read in API url and get all the data I need
+
+ API <- read.socrata("https://data.cityofchicago.org/api/v3/views/vsdy-d8k7/",
+  app_token = "", #use your own token
+  email     = "", #use your own email
+  password  = "" #use your own pw
+)
+head(API) # ensure data looks okay
+```
+
+API link - https://data.cityofchicago.org/api/v3/views/vsdy-d8k7/query.json
+
+```{r}
+#| label: Look at data and select variables 
+
+sapply(API, class) # checking to see what type of variables the data set has 
+
+lib_events <- API %>% #selecting the variables that I am interested in analyzing 
+  select (event_audiences, event_languages, event_types, location_address, location_zip, location_name, cancelled, event_id, location, event_types)
+
+
+#creating tables to better understand the data that I am working with and have an idea of what I can do
+#Also, helpful to ensure that it is covering a wide array and isn't all in one language or in one zipcode, etc.
+table(lib_events$event_languages)
+table(lib_events$event_audiences)
+table(lib_events$event_types)
+table(lib_events$location_name)
+table(lib_events$location_zip)
+unique(lib_events$event_types)
+```
+
+```{r}
+#| label: Deal with missing values
+#Virtual events do not have values in location_address field or other location fields, but I want to be able to group those events together so I add info or make them NA
+# I checked this on the Chicago Data Portal by checking event url links and verifying that blanks were virtual events.
+
+lib_events$location_address[lib_events$location_address == ""] <- NA #marking the address as NA
+lib_events$location_zip[lib_events$location_zip == ""] <- "Virtual" #marking zip as NA
+lib_events$location_name[lib_events$location_name == ""] <- "Virtual" #marking the name as "Virtual" so that I can bucket them
+lib_events$location[lib_events$location == ""] <- NA #marking missing locations as NA so that I can map the other events
+
+head(lib_events) # checking my work
+```
+
+```{r}
+#| label: Grouping variables for easier use
+
+
+#trying to figure out the best way to group the event_audiences values
+unique(API$event_audiences)
+# frequency table
+category_counts <- table(API$event_audiences)
+print(category_counts)
+
+
+lib_events <- lib_events %>%
+  mutate(
+    babies       = str_detect(event_audiences, "Babies"),
+    toddlers     = str_detect(event_audiences, "Toddlers"),
+    preschool    = str_detect(event_audiences, "Preschoolers"),
+    kids         = str_detect(event_audiences, "Kids"),
+    tweens       = str_detect(event_audiences, "Tweens"),
+    teens        = str_detect(event_audiences, "Teens"),
+    adults       = str_detect(event_audiences, "Adults"),
+    seniors      = str_detect(event_audiences, "Seniors"),
+    n_groups = babies + toddlers + preschool + kids + tweens + teens + adults + seniors,
+    audience_group = case_when(
+      n_groups > 1 ~ "multi-age",# multiple audiences → multi-age
+      babies | toddlers | preschool ~ "early childhood (0–5)",
+      kids | tweens ~ "kids (6–13)",
+      teens ~ "teens (13–19)",
+      adults ~ "adults",
+      seniors ~ "seniors",
+      TRUE ~ "other"
+    )
+  ) %>%
+  select(-babies, -toddlers, -preschool, -kids, -tweens, -teens, -adults, -seniors, -n_groups)
+
+
+# doing the same witth event types
+lib_events <- lib_events %>%
+  mutate(
+    event_type_group = case_when(
+      str_detect(event_types, "Story Time|Crafts, Games and Play") ~ "Kids & family",
+      str_detect(event_types, "Art, Movies and Performances|Author Events") ~ "Arts & culture",
+      str_detect(event_types, "Book Clubs|Writing and Poetry") ~ "Books & reading",
+      str_detect(event_types, "Continuing Education and College|Jobs and Careers") ~ "Education & career",
+      str_detect(event_types, "Computers and Technology") ~ "Tech",
+      str_detect(event_types, "Health and Science") ~ "Health",
+      str_detect(event_types, "Workshops|DIY") ~ "Workshops",
+      str_detect(event_types, "Celebrations|Outreach|Tours") ~ "Community",
+      str_detect(event_types, "Library Closures") ~ "Administrative",
+      TRUE ~ "other"
+    )
+  )
+#checking myself
+type <- lib_events %>% 
+select(event_types, event_type_group)
+
+```
+
+```{r}
+#| label: Bar Chart of number of events by event language 
+
+# filtering out English only events since there are so many of them in comparison to the others and want to see if that makes a better visual or not. 
+not_eng <- lib_events %>% 
+  filter(event_languages != "English")
+
+# Graphing the event languages without English since tthere are 2,950 of those which surpasses every other language. 
+ggplot(data = not_eng, aes(x = fct_infreq(event_languages), fill = event_languages)) +
+  geom_bar() +
+  geom_text(stat = "count",
+            aes(label = after_stat(count)),
+            hjust = -0.1, size = 3.5) +
+  scale_fill_brewer(palette = "Dark2") +
+  labs(
+    x = "Event Language",
+    y = "Number of Events",
+    title = "Number of Events by Language (Excluding English)",
+    fill = "Language"
+  ) +
+  theme_minimal() +
+  coord_flip(clip = "off")
+
+
+# Graphing the event languages with English to compare
+ggplot(data = lib_events, aes(x = fct_infreq(event_languages), fill = event_languages)) +
+  geom_bar() +
+  geom_text(stat = "count",
+            aes(label = after_stat(count)),
+            hjust = -0.1, size = 3.5) +
+  scale_fill_brewer(palette = "Dark2") +
+  labs(
+    x = "Event Language",
+    y = "Number of Events",
+    title = "Number of Events by Language",
+    fill = "Language"
+  ) +
+  theme_minimal() +
+  coord_flip(clip = "off")
+
+
+
+#decided to group the languages into "English, "Spanish", "English/Spanish" and "other" to see what the graph looks like
+lib_events <- lib_events %>%
+  mutate(language_group =
+           case_when(
+             event_languages == "English" ~ "English", #leaving English as is
+             event_languages == "Spanish (Español)" ~ "Spanish", #leaving Spanish as is
+             event_languages == "English | Spanish (Español)" ~ "English/Spanish", #leaving English/Spanish as is
+             TRUE ~ "Other" #everything else
+           ))
+
+#double checking myself
+lang <- lib_events %>% 
+  select(language_group, event_languages)
+
+
+#graphing it to see what it looks like 
+ggplot(data = lib_events, aes(x = fct_infreq(language_group), fill = language_group)) +
+  geom_bar() +
+  geom_text(stat = "count",
+            aes(label = after_stat(count)),
+            hjust = -0.1, size = 3.5) +
+  scale_fill_brewer(palette = "Dark2") +
+  labs(
+    x = "Event Language",
+    y = "Number of Events",
+    title = "Number of Events by Language",
+    fill = "Language"
+  ) +
+  theme_minimal() +
+  coord_flip(clip = "off")
+
+
+```
+
+```{r}
+#| label: Map of Chicago Showing Events by Zip Code
+
+
+# Always use spatial data as simple features
+options(tigris_class = "sf")
+options(tigris_use_cache = TRUE)
+
+# wanted a map of Chicago zips (or basically zips) 
+il_zctas <- zctas(year = 2020)
+
+#  get IL and filter to Chicago
+il_places <- places(state = "IL", year = 2020)
+chicago <- il_places[il_places$NAME == "Chicago", ]
+
+# keep only chicago zones
+chi_zips <- sf::st_intersection(il_zctas, chicago)
+
+# plot to check work
+plot(st_geometry(chi_zips),
+     col = "lightblue",
+     border = "darkblue",
+     main = "Chicago ZIP Code Areas")
+
+
+# clean up location lon/lat
+valid_point <- grepl("^POINT\\s*\\((-?\\d+\\.?\\d*)\\s+(-?\\d+\\.?\\d*)\\)$", lib_events$location)
+
+lib_events_clean <- lib_events %>% 
+  filter(valid_point)
+
+# convert to sf
+sf_use_s2(FALSE)  # turn off spherical geometry to avoid s2 issues
+lib_events_sf <- st_as_sf(
+  lib_events_clean,
+  wkt = "location",
+  crs = 4326
+)
+
+# Check CRSs
+st_crs(chi_zips)
+st_crs(lib_events_sf)
+
+# ensuring lib_events_sf match chi_zips
+lib_events_sf <- st_transform(lib_events_sf, st_crs(chi_zips))
+
+
+chi_events <- st_join(chi_zips, lib_events_sf, join = st_contains) %>%
+  group_by(ZCTA5CE20) %>%
+  summarise(num_events = n(), .groups = "drop")
+
+
+# plot static map with gradient based on number of events 
+tmap_mode("plot")  # static
+
+tm_shape(chi_events) +
+  tm_polygons("num_events",
+              palette = "GnBu",
+              style = "quantile",
+              title = "Number of Library Events") +
+  tm_layout(main.title = "Library Events in Chicago by ZIP Code",
+            legend.outside = TRUE)
+
+```
+
+```{r}
+#| label: Decision tree
+
+#creating a data set just for the decision tree 
+# making a new variable "Event_location that will be a binary no if virtual, yes if in person
+tree_data <- lib_events %>% 
+  select(location_name, event_type_group, event_languages, audience_group) %>% 
+  drop_na(location_name, event_type_group, event_languages, audience_group) %>% 
+  mutate(
+    event_location = if_else(
+      str_detect(location_name, regex("Virtual", ignore_case = TRUE)),
+      "no",
+      "yes"
+    )
+  )
+
+tree_spec <- decision_tree(tree_depth = 5, cost_complexity = 0) %>%
+  set_engine("rpart") %>%
+  set_mode("classification")
+
+tree_fit <- workflow() %>%
+  add_model(tree_spec) %>%
+  add_formula(as.factor(event_location) ~ event_type_group + event_languages + audience_group) %>%
+  fit(data = tree_data)
+
+simple_tree <- tree_fit %>% extract_fit_parsnip() %>% pluck("fit")
+
+op <- par(no.readonly = TRUE)
+on.exit(par(op), add = TRUE)
+par(mar = c(4, 4, 2, 1))  
+
+rpart.plot(
+  simple_tree,
+  type = 3,        
+  extra = 104,     
+  fallen.leaves = TRUE,
+  main = "Predicting Event Location"
+)
+
+png("Predicting_Event_Location.png", width = 5000, height = 700, res = 120)
+par(mar = c(4, 4, 2, 1))
+rpart.plot(
+  simple_tree,
+  type = 3,
+  extra = 104,
+  fallen.leaves = TRUE,
+  roundint = FALSE,
+  main = "Predicting Event Location"
+)
+
+```
